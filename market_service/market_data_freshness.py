@@ -13,6 +13,8 @@
 
 【告警】超过阈值 → 推飞书（与 cert-renew 同一机制：降权到 zsd 调 hermes send）
 """
+import hashlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -491,14 +493,31 @@ MARKET_SRC_MAX_MISSED_SESSIONS = 1
 
 
 def log(msg):
+    """写日志。
+
+    ⚠️ 2026-12-05 修复：本函数自己写 LOG_PATH，而 systemd unit 同时配置了
+       `StandardOutput=append:<同一文件>` + `StandardError=append:<同一文件>`，
+       于是每一行落盘 **两次**（02:35 那个块在日志里出现两遍就是这原因）。
+       排查时极易误判成"探针跑了两次 / 告警发了两次"。
+       现在：只要检测到 stdout 已被重定向到本文件（systemd 场景），就只 print，
+       由 systemd 负责落盘；手动运行（stdout 是终端）才自己写文件。
+    """
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     try:
-        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        _stdout_is_logfile = False
+        try:
+            _st = os.fstat(sys.stdout.fileno())
+            _ft = os.stat(LOG_PATH)
+            _stdout_is_logfile = (_st.st_dev, _st.st_ino) == (_ft.st_dev, _ft.st_ino)
+        except Exception:
+            _stdout_is_logfile = False
+        if not _stdout_is_logfile:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
     except Exception:
         pass
-    print(line)
+    print(line, flush=True)
 
 
 # 干跑观察期开关（评审纪律：上线前先只记录不推送）
@@ -506,6 +525,124 @@ def log(msg):
 #   观察满「1 个完整交易日 + 1 个非交易日 + 1 次凌晨非交易时段」且零误报后，
 #   由 probe_dryrun_review.py 复核并切换为推送模式。
 DRY_RUN = os.environ.get("PROBE_DRY_RUN", "1") not in ("0", "", "false", "False")
+
+
+COOLDOWN_STATE_PATH = "/home/zsd/financial-data-service/logs/.notify_cooldown.json"
+COOLDOWN_SECONDS = 6 * 3600  # 同指纹 6h 冷却（2026-11-26 自检修复：11-25 单日 12 条同内容告警）
+# 同一条**问题**（同一源同一类故障）的重复提醒间隔。
+# ⚠️ 2026-12-05 修复用户 10-26 就质疑过的"每到期一批就重新触发"：
+#    旧实现按**整条消息**算指纹 → 1440 分钟滚动窗口每滑过一条新阈值，
+#    消息就多一行 → 指纹变 → 冷却失效。实测 12-05 02:35/05:05/07:35/09:35
+#    各推一次，内容只是问题条数 1→2→3→4，本质是同一起 zhihu 故障在刷屏。
+#    改为按**问题身份**（源+故障类别，忽略分钟数/百分比/次数）去重，
+#    同一问题 24h 内只提醒一次；新增的问题类型仍会立刻告警。
+PROBLEM_COOLDOWN_SECONDS = 24 * 3600
+
+
+def _problem_key(problem: str) -> str:
+    """把一条问题描述归一成稳定的身份标识。
+
+    目标：同一起故障无论窗口怎么滑动（分钟数/成功率/次数变化）都映射到同一个 key，
+    但"换了源"或"换了故障类型"必须算新问题。
+
+    ⚠️ 只做"数字抹平"是不够的：`源 zhihu 成功率 77.6%` 与 `源 zhihu 成功率 66.7%`
+       抹平后确实同 key，但 `核心源 zhihu 最近成功在 201 分钟前` 抹平后是另一个 key，
+       而它俩本质是同一起"zhihu 挂了"。所以这里按**源名 + 故障类别**显式归类。
+    """
+    import re as _re
+    p = problem.strip()
+    # 1) 重复错误 / 接口稳定返回无效内容（按 源/子类型 区分）
+    m = _re.search(r"源\s+([\w/\-]+)\s+近\s*\d+\s*分钟出现\**高度重复", p)
+    if m:
+        return f"repeat:{m.group(1)}"
+    # 2) 成功率低于阈值
+    m = _re.search(r"源\s+([\w/\-]+)\s+近\s*\d+\s*分钟成功率", p)
+    if m:
+        return f"failrate:{m.group(1)}"
+    # 3) 核心源陈旧 / 超过 N 分钟阈值
+    m = _re.search(r"核心源\s+([\w/\-]+)\s+最近成功在\s*\d+\s*分钟前", p)
+    if m:
+        return f"stale:{m.group(1)}"
+    # 4) 表行数不增长
+    m = _re.search(r"表\s+([\w\-]+)\s+近\s*\d+\s*分钟新增", p)
+    if m:
+        return f"nogrow:{m.group(1)}"
+    # 5) 业务身份重复入库
+    m = _re.search(r"表\s+([\w\-]+)\s+存在重复业务身份", p)
+    if m:
+        return f"dup:{m.group(1)}"
+    # 6) 兜底：抹平数字后取摘要（保持旧行为，至少数值波动不重复告警）
+    return "misc:" + "".join("#" if ch.isdigit() else ch for ch in p)[:120]
+
+
+def _problem_cooldown(problem: str, record: bool = False) -> bool:
+    """单条问题的冷却闸。返回 True = 该问题在 PROBLEM_COOLDOWN_SECONDS 内已提醒过。"""
+    try:
+        key = "p:" + _problem_key(problem)
+        now = time.time()
+        try:
+            with open(COOLDOWN_STATE_PATH) as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        state = {k: v for k, v in state.items()
+                 if isinstance(v, (int, float)) and now - v < 30 * 86400}
+        last = state.get(key, 0)
+        if not record and isinstance(last, (int, float)) and last and now - last < PROBLEM_COOLDOWN_SECONDS:
+            log(f"[COOLDOWN] 同一问题 {int((now - last) / 3600)} 小时前已提醒过"
+                f"（阈值 {PROBLEM_COOLDOWN_SECONDS // 3600}h），本次跳过：{_problem_key(problem)}")
+            return True
+        if record:
+            state[key] = now
+            tmp = COOLDOWN_STATE_PATH + ".tmp"
+            os.makedirs(os.path.dirname(COOLDOWN_STATE_PATH), exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(state, f)
+            os.replace(tmp, COOLDOWN_STATE_PATH)
+        return False
+    except Exception as e:
+        log(f"[COOLDOWN] 问题冷却判断异常（不阻塞告警）: {e}")
+        return False
+
+
+def _cooldown(msg, record=False):
+    """同指纹冷却闸。返回 True = 应跳过（COOLDOWN_SECONDS 内发过完全相同的内容）。
+
+    record=True 只在**确认发送成功后**调用，避免发送失败也占用冷却窗口。
+    状态文件任何读写失败都不阻塞告警（fail-open）。
+    """
+    try:
+        # 2026-11-28 自检修复：指纹先做数字归一，同条件仅数值波动（75.0%→66.7%）不再算新指纹
+        _key = "".join("#" if ch.isdigit() else ch for ch in msg.strip())
+        fp = hashlib.sha1(_key.encode("utf-8")).hexdigest()[:16]
+        now = time.time()
+        try:
+            with open(COOLDOWN_STATE_PATH) as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        state = {k: v for k, v in state.items()
+                 if isinstance(v, (int, float)) and now - v < 7 * 86400}
+        last = state.get(fp, 0)
+        if not record and isinstance(last, (int, float)) and last and now - last < COOLDOWN_SECONDS:
+            log(f"[COOLDOWN] 同指纹告警 {int((now - last) / 60)} 分钟前已发"
+                f"（阈值 {COOLDOWN_SECONDS // 3600}h），本次跳过：{msg.strip().splitlines()[0][:60]}")
+            return True
+        if record:
+            state[fp] = now
+            tmp = COOLDOWN_STATE_PATH + ".tmp"
+            os.makedirs(os.path.dirname(COOLDOWN_STATE_PATH), exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(state, f)
+            os.replace(tmp, COOLDOWN_STATE_PATH)
+        return False
+    except Exception as e:
+        log(f"[COOLDOWN] 冷却判断异常（不阻塞告警）: {e}")
+        return False
 
 
 def notify(msg):
@@ -525,6 +662,8 @@ def notify(msg):
     if not os.access(HERMES_BIN, os.X_OK):
         log(f"告警发送失败：{HERMES_BIN} 不可执行")
         return
+    if _cooldown(msg):
+        return
     try:
         subprocess.run(
             ["/usr/bin/sudo", "-u", "zsd", "env", "HOME=/home/zsd",
@@ -532,6 +671,7 @@ def notify(msg):
              HERMES_BIN, "send", "-t", FEISHU_TARGET, msg],
             capture_output=True, text=True, timeout=40,
         )
+        _cooldown(msg, record=True)
         log("已推送飞书告警")
     except Exception as e:
         log(f"告警发送异常: {e}")
@@ -1020,9 +1160,22 @@ def main():
         log(f"=== 检测到 {len(problems)} 个问题 ===")
         for p in problems:
             log(f"  - {p}")
-        notify("【8084 行情数据新鲜度告警】\n" +
-               "\n".join(f"· {p}" for p in problems) +
+        # 按问题身份去重：只推「24h 内没提醒过」的问题，避免滚动窗口滑动导致
+        # 同一起故障反复刷屏（用户 10-26 质疑、12-05 复现的 bug）。
+        fresh = [p for p in problems if not _problem_cooldown(p)]
+        if not fresh:
+            log(f"[COOLDOWN] {len(problems)} 个问题均已在 24h 内提醒过，本次不推送")
+            return 0
+        skipped = len(problems) - len(fresh)
+        head = "【8084 行情数据新鲜度告警】"
+        if skipped:
+            head += f"（另有 {skipped} 条同类问题 24h 内已提醒过，不重复推送）"
+        notify(head + "\n" +
+               "\n".join(f"· {p}" for p in fresh) +
                f"\n采集周期约 5 分钟，非交易日部分源会失败属正常。详见 {LOG_PATH}")
+        # 推送成功后登记，失败(DRY_RUN/无目标)也登记——否则每 30 分钟重试同一条
+        for p in fresh:
+            _problem_cooldown(p, record=True)
         return 1
 
     log("=== 全部指标正常 ===")
