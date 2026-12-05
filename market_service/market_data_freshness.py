@@ -196,7 +196,12 @@ CALENDAR_MAX_AGE_H = 24 * 7   # 日历缓存 7 天
 #    但 news_data 近 60 分钟新增 0 行 → 被误判成「数据停止写入」。
 #    正确判据 = 新闻类采集器**成功次数**（rss / zhihu / news_aggregator / sina），
 #    而不是表行数。行数只作为参考信息打印，不参与告警判定。
-NEWS_SOURCES = {"rss", "zhihu", "news_aggregator", "sina", "zhihu_global", "zhihu_hot_list"}
+NEWS_SOURCES = {"rss", "zhihu", "news_aggregator", "sina"}
+# ⚠️ 2026-12-05 修正：原来这里还列了 "zhihu_global" 和 "zhihu_hot_list"，
+#    但 collection_log.source **只记采集器名**（zhihu），细分类型在 data_type 字段。
+#    结果每轮都打印 `[NO-SUCCESS] zhihu_global: 成功 0 次, 最近 无` —— 永远为 0 的假噪音，
+#    看着像 zhihu 采集全挂，实际 zhihu 那一行是 OK 的。排查时极易误导。
+#    判定采集器存活一律用 source；要看细分类型请查 collection_log.data_type。
 # 新闻类采集器：近 N 分钟内至少成功 N 次才算存活（安静时段容忍度高）
 NEWS_COLLECTOR_WINDOW_MIN = 60
 NEWS_COLLECTOR_MIN_SUCCESS = 1
