@@ -605,6 +605,9 @@ async def get_history(
                     "frequency": "intraday_snapshot"}
         else:
             raise HTTPException(400, f"不支持的历史数据类型: {data_type}")
+    except HTTPException:
+        raise  # 2026-12-04 自检修：缺这两行时 400 会被下面 except Exception 吞成 500，
+               # 导致 12-03 18:30 cron 把「参数写错」误报成「8084 history 全 500」
     except Exception as e:
         logger.exception(f"历史查询失败: {e}")
         raise HTTPException(500, str(e))
