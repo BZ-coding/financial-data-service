@@ -18,10 +18,16 @@ from datetime import datetime, timezone, timedelta
 
 from .base import BaseCollector, CollectResult
 
-# 让 /home/zsd/zhihu_mcp.py 可被 import
-_ZHIHU_LIB_PATH = '/home/zsd'
-if _ZHIHU_LIB_PATH not in sys.path:
-    sys.path.insert(0, _ZHIHU_LIB_PATH)
+# ⚠️ zhihu_mcp.py 在 2026-12-04 18:39 随家目录整理从 /home/zsd 移到
+#    /home/zsd/workspace/01_scripts/zhihu/，此处路径未同步 → 12-05 00:08 服务重启后
+#    全部采集报「zhihu_mcp 不可用」。改为多路径探测，避免再次因搬家断链。
+_ZHIHU_LIB_PATHS = [
+    '/home/zsd/workspace/01_scripts/zhihu',
+    '/home/zsd',
+]
+for _p in _ZHIHU_LIB_PATHS:
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 logger = logging.getLogger(__name__)
 TZ = timezone(timedelta(hours=8))
@@ -51,6 +57,7 @@ class ZhihuCollector(BaseCollector):
         ]
         self.logger = logging.getLogger(__name__)
         # 延迟 import — 避免 collector 加载时 token 问题
+        self._load_error = None
         try:
             from zhihu_mcp import zhihu_search, global_search, hot_list, ask_zhida
             self._zhihu_search = zhihu_search
@@ -60,7 +67,15 @@ class ZhihuCollector(BaseCollector):
             self._available = True
             logger.info("ZhihuCollector 初始化成功，知乎 4 个工具已加载")
         except Exception as e:
-            logger.warning(f"ZhihuCollector 加载 zhihu_mcp 失败: {e}")
+            # 区分「模块找不到」和「模块内报错(如 token)」，别让告警只留一句无信息量的
+            # "zhihu_mcp 不可用" —— 排查时根本看不出是路径断了还是凭据失效。
+            if isinstance(e, ModuleNotFoundError):
+                self._load_error = (
+                    f"zhihu_mcp 模块未找到（已试路径: {', '.join(_ZHIHU_LIB_PATHS)}）"
+                )
+            else:
+                self._load_error = f"zhihu_mcp 加载异常 {type(e).__name__}: {e}"
+            logger.warning(f"ZhihuCollector 加载 zhihu_mcp 失败: {self._load_error}")
             self._available = False
 
     def _search_sync(self, query: str, count: int, search_kind: str = 'site') -> List[Dict[str, Any]]:
@@ -95,7 +110,8 @@ class ZhihuCollector(BaseCollector):
         if not self._available:
             return CollectResult(
                 success=False, data=None, source="zhihu", symbol=symbol,
-                data_type=data_type, error="zhihu_mcp 不可用",
+                data_type=data_type,
+                error=self._load_error or "zhihu_mcp 不可用",
                 duration_seconds=time.time() - start,
             )
 
