@@ -810,6 +810,40 @@ def _backup_covered(cur, src, cadence_map, now, thr):
     return None
 
 
+def _failure_breakdown(hours=24, topn=3):
+    """近 N 小时失败分布（source/data_type/错误摘要），供告警自带定性依据。
+
+    为什么需要：告警曾连续 4 次用「非交易日部分源会失败属正常」套话解释交易日异常。
+    定性必须来自 collection_log 实测数据，不能来自会话临场话术。
+    查询失败一律 fail-open（返回说明串），不阻塞告警。
+    """
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+        cur = con.cursor()
+        since = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute("""
+            SELECT source, data_type, error_message, COUNT(*) AS n
+            FROM collection_log
+            WHERE started_at >= ? AND status='failed'
+            GROUP BY source, data_type, error_message
+            ORDER BY n DESC LIMIT ?
+        """, (since, topn))
+        rows = cur.fetchall()
+        cur.execute("SELECT COUNT(*) FROM collection_log WHERE started_at >= ? AND status='failed'",
+                    (since,))
+        tot = cur.fetchone()[0] or 0
+        con.close()
+    except sqlite3.Error as e:
+        return f"失败分布查询失败({e})"
+    if not rows:
+        return f"近{hours}h collection_log 无失败记录"
+    parts = []
+    for src, dt, err, n in rows:
+        err = (err or "无错误信息").replace("\n", " ")[:40]
+        parts.append(f"{src}/{dt} ×{n}「{err}」")
+    return f"近{hours}h 失败 {tot} 次，分布: " + "；".join(parts)
+
+
 def main():
     problems = []
     now = datetime.now(timezone(timedelta(hours=8)))
@@ -1175,9 +1209,11 @@ def main():
         head = "【8084 行情数据新鲜度告警】"
         if skipped:
             head += f"（另有 {skipped} 条同类问题 24h 内已提醒过，不重复推送）"
+        # 定性写死在脚本里、依据取自 collection_log 实测：禁止会话临场套话。
+        td = "交易日" if is_trading_day() else "非交易日"
         notify(head + "\n" +
                "\n".join(f"· {p}" for p in fresh) +
-               f"\n采集周期约 5 分钟，非交易日部分源会失败属正常。详见 {LOG_PATH}")
+               f"\n采集周期约 5 分钟；今日={td}；{_failure_breakdown()}\n详见 {LOG_PATH}")
         # 推送成功后登记，失败(DRY_RUN/无目标)也登记——否则每 30 分钟重试同一条
         for p in fresh:
             _problem_cooldown(p, record=True)
