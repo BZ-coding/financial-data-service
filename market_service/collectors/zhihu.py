@@ -52,17 +52,26 @@ _TRANSIENT_ERROR_MARKERS = (
 )
 
 
+# 批量 query 总时间预算（秒）：超过后不再发起新 query，避免拖慢顺序执行的 scheduler
+BATCH_TIME_BUDGET_S = 90
+
+
 def _is_transient(exc: BaseException) -> bool:
     """判断是否瞬态网络错误（可重试）。凭据/参数类错误不算，必须原样抛出。"""
     s = f"{type(exc).__name__}: {exc}".lower()
     return any(m in s for m in _TRANSIENT_ERROR_MARKERS)
 
 
-def _retry_transient(fn, *args, attempts: int = 3, backoff=(2, 5), **kwargs):
-    """调 fn，遇瞬态网络错误退避重试。
+def _retry_transient(fn, *args, attempts: int = 2, backoff=(1.5,), **kwargs):
+    """调 fn，遇瞬态网络错误退避重试（默认共 2 次尝试 = 重试 1 次）。
 
-    非瞬态错误（如 token 失效、参数错）立即抛出 —— 别让重试把真故障拖成 3 倍耗时。
-    3 次尝试后仍失败才向上抛，即真的连续 3 次连不上才算一次采集失败。
+    ⚠️ 2026-12-19 踩坑：不要把 attempts 设成 3 再叠加 base 类的
+    collect_with_retry(max_retries=3) —— scheduler 调的是后者，两层相乘会变成
+    最多 9 次 SSE 握手；而 scheduler 对订阅是**顺序 await**，一次 zhihu 采集
+    能堵 2~4 分钟（实测 138s + 121s），拖慢后面所有订阅。
+    现在 zhihu 覆写 collect_with_retry 只跑一轮，重试统一在这一层做。
+
+    非瞬态错误（如 token 失效、参数错）立即抛出 —— 别让重试把真故障拖长。
     """
     for i in range(attempts):
         try:
@@ -141,6 +150,18 @@ class ZhihuCollector(BaseCollector):
         """同步调知乎直答"""
         return self._ask_zhida(question, model=model)
 
+    async def collect_with_retry(self, symbol, data_type, max_retries=3,
+                                 backoff_factor=2.0, initial_delay=1.0, **kwargs):
+        """覆写 base：只跑一轮，重试交给 _retry_transient（query/调用级）。
+
+        base 版本对 success=False 的结果**不 sleep 就立刻重试**，而且 scheduler
+        传 max_retries=3 → 一次失败会在几秒内连打 3 次握手（网络抖动期必然全灭），
+        再叠加我在 _search_sync 里的重试就是 3×3。这里收敛成：
+        每个 query/每次调用自己重试 1 次，整批逐 query 隔离，不再外层重复。
+        """
+        await self._acquire_token()
+        return await self.collect(symbol, data_type, **kwargs)
+
     async def _collect_queries(self, queries, count, kind, data_type, start, loop) -> CollectResult:
         """批量跑多个 query，逐 query 隔离失败。
 
@@ -151,7 +172,16 @@ class ZhihuCollector(BaseCollector):
         全部失败才报 failure，并把首个错误写进 error 便于定位。
         """
         all_items, failed = [], []
-        for q in queries:
+        # 整批时间预算：scheduler 顺序 await 所有订阅，zhihu 不能无限堵住后面的源。
+        # 超过预算后不再发起新 query（已经在跑的那个等它结束），拿到多少算多少。
+        deadline_s = BATCH_TIME_BUDGET_S
+        for qi, q in enumerate(queries):
+            elapsed = time.time() - start
+            if qi > 0 and elapsed > deadline_s:
+                self.logger.warning(
+                    f"{data_type} 已耗时 {elapsed:.0f}s 超过 {deadline_s:.0f}s 预算，"
+                    f"跳过剩余 {len(queries) - qi} 个 query（已拿 {len(all_items)} 条）")
+                break
             try:
                 items = await loop.run_in_executor(
                     None, self._search_sync, q, count, kind
