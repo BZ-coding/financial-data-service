@@ -391,6 +391,108 @@ class CommunityEnhancedCollector(BaseCollector):
             self.logger.warning(f"_fetch_main_fund_rank 异常: {e}")
             return None
 
+    def _fetch_main_fund_rank_ths(self, top_n: int = 20) -> Optional[List[Dict[str, Any]]]:
+        """主力资金榜兜底：同花顺口径（akshare stock_fund_flow_individual）。
+
+        2026-12-19 新增，起因同 sector_fund_flow 的 11-13 那次：东财 push2delay
+        对本机出口 IP 的封禁继续恶化 —— 实测 main_fund_rank 10 天 18 失败/14 成功，
+        盘中 09:30/10:30/13:00/14:00 各轮都失败，失败耗时 22~30s（= 3 次重试全跑完
+        仍被拒），加次数治不了；同一时刻 push2delay / push2 / push2his 三个域名
+        直连全部不通，连 akshare 的东财口径（stock_individual_fund_flow_rank）也挂。
+        而同花顺口径 **不受影响**（实测 5218 条 / 13.3s）。
+
+        字段对齐东财口径（下游按 flow_type 取数，不看 source/provider）：
+          东财   f62=主力净流入(元) / f184=占比×100 / f66,f70,f76,f78=超大/大/中/小单
+          同花顺 净额=**字符串带单位**（"1.53亿"/"-4911.69万"）/ 无占比 / 无四档拆解
+        量纲差异处理与 sector_fund_flow 一致：净额换算成元，main_net_pct 与
+        四档字段留空（下游按缺失处理），provider='ths' 仅用于追溯。
+        排序：东财按 f62 降序取 Top N；同花顺无此排序键 → 按净额降序自排。
+        """
+        def _num(v):
+            try:
+                return float(str(v).replace("%", "").replace(",", "").strip())
+            except (TypeError, ValueError):
+                return None
+
+        def _amount(v):
+            """'1.53亿' → 1.53e8；'-4911.69万' → -49116900.0；纯数字原样"""
+            if v is None:
+                return None
+            if isinstance(v, (int, float)):
+                return float(v)
+            s = str(v).strip().replace(",", "")
+            if not s:
+                return None
+            mult = 1.0
+            if s.endswith("亿"):
+                mult, s = 1e8, s[:-1]
+            elif s.endswith("万"):
+                mult, s = 1e4, s[:-1]
+            try:
+                return float(s) * mult
+            except ValueError:
+                return None
+
+        try:
+            import akshare as ak
+            df = None
+            last_err = None
+            for attempt in range(3):
+                try:
+                    df = ak.stock_fund_flow_individual(symbol="即时")
+                    if df is not None and len(df):
+                        break
+                    df = None
+                except Exception as e:
+                    last_err = e
+                    df = None
+                if attempt < 2:
+                    import time as _t
+                    _t.sleep(2 + attempt * 2)
+            if df is None or len(df) == 0:
+                if last_err:
+                    self.logger.warning(
+                        f"_fetch_main_fund_rank_ths 同花顺返回异常: {last_err}")
+                return None
+
+            rows = []
+            for row in df.to_dict("records"):
+                rows.append({
+                    "symbol": str(row.get("股票代码") or "").strip() or None,
+                    "name": row.get("股票简称"),
+                    "price": _num(row.get("最新价")),
+                    "change_pct": _num(row.get("涨跌幅")),
+                    "main_net_inflow": _amount(row.get("净额")),
+                })
+            rows = [r for r in rows if r["symbol"]]
+            # 同花顺不给排序，按净额降序自己排（东财原接口是 fid=f62 po=1 降序）
+            # 无净额的排最后；显式转 float 避免类型检查把混合值当 str
+            rows.sort(key=lambda r: (r["main_net_inflow"] is None,
+                                     -float(r["main_net_inflow"] or 0)))
+            items = []
+            for i, r in enumerate(rows[:top_n], start=1):
+                items.append({
+                    "rank_no": i,
+                    "symbol": r["symbol"],
+                    "name": r["name"],
+                    "price": r["price"],
+                    "change_pct": r["change_pct"],
+                    "main_net_inflow": r["main_net_inflow"],
+                    "main_net_pct": None,        # 同花顺不提供占比
+                    "super_large_net": None,     # 同花顺不提供四档拆解
+                    "large_net": None,
+                    "medium_net": None,
+                    "small_net": None,
+                    "provider": "ths",           # 仅追溯用
+                })
+            self.logger.info(
+                f"_fetch_main_fund_rank_ths 获取 {len(items)} 条（同花顺兜底，"
+                f"源共 {len(rows)} 只）")
+            return items or None
+        except Exception as e:
+            self.logger.warning(f"_fetch_main_fund_rank_ths 异常: {e}")
+            return None
+
     def _fetch_sector_fund_flow(self, kind: str = "industry", top_n: int = 15, timeout: int = 5, max_retries: int = 3) -> Optional[List[Dict[str, Any]]]:
         """
         板块资金流 (industry/concept)
@@ -581,10 +683,21 @@ class CommunityEnhancedCollector(BaseCollector):
                 functools.partial(self._fetch_main_fund_rank, top_n=top_n)
             )
             if items is None:
+                # 东财 push2delay 对本机出口 IP 的封禁在恶化（2026-12-19 实测盘中
+                # 各轮 3 次重试跑满 22~30s 仍被拒）→ 切同花顺口径兜底。
+                # 处理方式与 sector_fund_flow 的 11-13 那次保持一致。
+                items = await asyncio.to_thread(
+                    functools.partial(self._fetch_main_fund_rank_ths, top_n=top_n)
+                )
+                if items:
+                    self.logger.warning(
+                        f"main_fund_rank 东财不可用，已切同花顺兜底，{len(items)} 条")
+            if items is None:
                 return CollectResult(
                     success=False, data=None, source="eastmoney_em",
                     symbol="__main_fund__", data_type=data_type,
-                    error="主力资金榜请求失败", duration_seconds=(now_tz() - start).total_seconds()
+                    error="主力资金榜请求失败（东财与同花顺兜底均失败）",
+                    duration_seconds=(now_tz() - start).total_seconds()
                 )
             # 给每条加 flow_type 和 rank_date
             for it in items:

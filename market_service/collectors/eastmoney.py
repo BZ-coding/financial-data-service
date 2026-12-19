@@ -157,7 +157,12 @@ class EastMoneyCollector(BaseCollector):
     async def collect(self, data_type: str, symbol: str, **kwargs) -> CollectResult:
         if data_type == "price":
             return await self.fetch_price(symbol)
-        return CollectResult(success=False, source="eastmoney", symbol=symbol, data_type=data_type, error=f"不支持 data_type={data_type}")
+        # ⚠️ 2026-12-19 修复：这里原来漏了必填参数 data → 只要 data_type 不是 price
+        #    就抛 TypeError: CollectResult.__init__() missing 1 required positional
+        #    argument: 'data'，把「不支持的类型」伪装成崩溃，排查时看不到真实原因。
+        return CollectResult(success=False, data=None, source="eastmoney",
+                             symbol=symbol, data_type=data_type,
+                             error=f"不支持 data_type={data_type}")
 
     async def collect_batch(self, data_type: str, symbols: List[str], **kwargs) -> List[CollectResult]:
         """批量采集（顺序执行）"""
